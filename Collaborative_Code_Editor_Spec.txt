@@ -1,0 +1,329 @@
+================================================================================
+        REAL-TIME COLLABORATIVE CODE EDITOR — FULL BUILD SPECIFICATION
+     React · TypeScript · Node.js · Express · WebSockets · Monaco · Piston · PostgreSQL
+================================================================================
+
+
+────────────────────────────────────────────────────────────────────────────────
+1. PROJECT OVERVIEW
+────────────────────────────────────────────────────────────────────────────────
+
+A browser-based collaborative IDE where multiple users join a shared "room" and
+edit code simultaneously. All edits are synced in real-time using Operational
+Transformation (OT). Users can execute code in-browser via a sandboxed API and
+see each other's cursors live. The app is containerized with Docker and persists
+session/user data in PostgreSQL.
+
+
+────────────────────────────────────────────────────────────────────────────────
+2. TECH STACK
+────────────────────────────────────────────────────────────────────────────────
+
+  Layer                 Technology
+  ──────────────────    ─────────────────────────────────────
+  Frontend              React, TypeScript, Monaco Editor
+  Real-time Sync        ShareDB (OT), WebSockets
+  Backend               Node.js, Express
+  Code Execution        Piston API (self-hosted or public)
+  Database              PostgreSQL
+  Containerization      Docker, Docker Compose
+
+
+────────────────────────────────────────────────────────────────────────────────
+3. ARCHITECTURE OVERVIEW
+────────────────────────────────────────────────────────────────────────────────
+
+  Browser (React + Monaco)
+          |
+          | WebSocket (ws://)
+          ↓
+  Node.js / Express Server
+      ├── ShareDB (OT Engine)         ← handles collaborative sync
+      ├── REST API (/execute, /rooms, /auth)
+      ├── Piston API client           ← forwards code execution requests
+      └── PostgreSQL (via pg / Prisma)
+              ├── users
+              ├── rooms
+              └── documents (snapshots)
+
+Three communication channels:
+
+  /sharedb   — WebSocket — all collaborative document sync via OT
+  /presence  — WebSocket — real-time cursor and selection broadcasting
+  REST HTTP  — room creation, code execution, language listing
+
+
+────────────────────────────────────────────────────────────────────────────────
+4. FULL FEATURE LIST
+────────────────────────────────────────────────────────────────────────────────
+
+  Core Features
+  -------------
+  • Create or join a named room via a room code / URL
+  • Real-time collaborative editing with OT conflict resolution (ShareDB)
+  • Live remote cursor and selection highlighting per user (unique colors)
+  • Language selector supporting 10+ languages via Monaco + Piston
+  • Run Code button → sends code + language to Piston API → displays
+    stdout / stderr / exit code in an output panel
+  • Syntax highlighting, bracket matching, basic autocomplete (Monaco built-in)
+
+  Session & Persistence
+  ----------------------
+  • Users get a display name (no auth required, or optional JWT-based auth)
+  • Room metadata (name, language, created_at) stored in PostgreSQL
+  • Document snapshots periodically saved to PostgreSQL via ShareDB
+  • On rejoin, document is restored from the last saved snapshot
+
+  UI Panels
+  ----------
+  • Left    — File / room info sidebar
+  • Center  — Monaco Editor (full width, full height)
+  • Bottom  — Output console panel (stdout, stderr, execution time)
+  • Top bar — Room ID, language selector, connected users list, Run button
+
+
+────────────────────────────────────────────────────────────────────────────────
+5. DATABASE SCHEMA
+────────────────────────────────────────────────────────────────────────────────
+
+  -- Users (optional lightweight auth)
+  CREATE TABLE users (
+    id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    display_name  TEXT NOT NULL,
+    color         TEXT NOT NULL,   -- assigned cursor color
+    created_at    TIMESTAMP DEFAULT NOW()
+  );
+
+  -- Rooms
+  CREATE TABLE rooms (
+    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    room_code   TEXT UNIQUE NOT NULL,
+    language    TEXT DEFAULT 'javascript',
+    created_at  TIMESTAMP DEFAULT NOW()
+  );
+
+  -- Document Snapshots (ShareDB checkpoint)
+  CREATE TABLE documents (
+    id        UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    room_id   UUID REFERENCES rooms(id),
+    snapshot  JSONB NOT NULL,     -- ShareDB doc snapshot
+    version   INTEGER NOT NULL,
+    saved_at  TIMESTAMP DEFAULT NOW()
+  );
+
+  -- Ops Log (for ShareDB PostgreSQL adapter)
+  CREATE TABLE ops (
+    id          SERIAL PRIMARY KEY,
+    collection  TEXT NOT NULL,
+    doc_id      TEXT NOT NULL,
+    version     INTEGER NOT NULL,
+    op          JSONB NOT NULL,
+    created_at  TIMESTAMP DEFAULT NOW()
+  );
+
+
+────────────────────────────────────────────────────────────────────────────────
+6. BACKEND — Node.js / Express
+────────────────────────────────────────────────────────────────────────────────
+
+  6.1  Entry Point (server.ts)
+  ----------------------------
+  • Create HTTP server from Express app
+  • Attach ShareDB WebSocket stream to /sharedb path
+  • Attach custom WS server on /presence path for cursor presence
+  • Listen on PORT 3001
+
+  6.2  ShareDB Setup
+  ------------------
+  • Use sharedb package with a PostgreSQL adapter for snapshot + ops storage
+  • Document collection name: "coderooms"
+  • Document ID: room_code
+  • Document structure: { content: "", language: "javascript" }
+  • On WebSocket connection to /sharedb, pipe it to backend.listen()
+
+  6.3  Presence Server (Cursor Sync)
+  -----------------------------------
+  • Separate WebSocket server on /presence
+  • Each client sends:
+      { userId, roomCode, cursor: { lineNumber, column }, selection, color, name }
+  • Server broadcasts to all OTHER clients in the same room
+  • Maintain a Map<roomCode, Map<userId, presenceData>>
+  • On disconnect, broadcast a "user-left" event with userId
+
+  6.4  REST Endpoints
+  -------------------
+
+    POST  /api/rooms
+      Body:    { language }
+      Action:  Generates unique 6-char room code, inserts into rooms table
+      Returns: { roomCode, language }
+
+    GET   /api/rooms/:roomCode
+      Action:  Validates room exists
+      Returns: room metadata
+
+    POST  /api/execute
+      Body:    { language, version, code, stdin? }
+      Action:  Forwards to Piston API → POST https://emkc.org/api/v2/piston/execute
+      Returns: { stdout, stderr, code, signal }
+
+    GET   /api/languages
+      Action:  Fetches and caches supported runtimes from Piston
+      Returns: list of { language, version }
+
+  6.5  Docker Setup (docker-compose.yml)
+  ---------------------------------------
+
+    services:
+      postgres:
+        image: postgres:15
+        environment:
+          POSTGRES_DB:       collab_editor
+          POSTGRES_USER:     admin
+          POSTGRES_PASSWORD: secret
+        ports:   ["5432:5432"]
+        volumes: [pgdata:/var/lib/postgresql/data]
+
+      server:
+        build: ./server
+        ports:  ["3001:3001"]
+        environment:
+          DATABASE_URL:    postgres://admin:secret@postgres:5432/collab_editor
+          PISTON_API_URL:  https://emkc.org/api/v2/piston
+        depends_on: [postgres]
+
+      client:
+        build: ./client
+        ports:  ["3000:3000"]
+        environment:
+          REACT_APP_SERVER_URL: http://localhost:3001
+
+
+────────────────────────────────────────────────────────────────────────────────
+7. FRONTEND — React + TypeScript
+────────────────────────────────────────────────────────────────────────────────
+
+  7.1  Component Structure
+  ------------------------
+
+    App.tsx
+    ├── LandingPage.tsx       ← create room or enter room code
+    └── EditorPage.tsx        ← main editor layout
+        ├── TopBar.tsx        ← room info, language selector, run button, users
+        ├── MonacoEditor.tsx  ← editor core + ShareDB binding + cursor decorations
+        ├── OutputPanel.tsx   ← stdout/stderr display, execution time
+        └── UserList.tsx      ← connected users with color indicators
+
+  7.2  ShareDB Client Integration (MonacoEditor.tsx)
+  ---------------------------------------------------
+  1. Connect to ws://localhost:3001/sharedb using sharedb/lib/client
+  2. Open document: connection.get('coderooms', roomCode)
+  3. doc.subscribe() → on ready, set Monaco model value to doc.data.content
+  4. On Monaco onChange:
+       a. Compute text diff from previous value
+       b. Create ShareDB text op (sharedb-string-binding or manual)
+       c. doc.submitOp(op)
+  5. On doc 'op' event (remote op received):
+       a. Apply text changes to Monaco model WITHOUT triggering another submitOp
+       b. Use Monaco's executeEdits() to apply remote delta
+  6. Use sharedb-string-binding library to simplify steps 4–5 if desired
+
+  7.3  Cursor Presence (MonacoEditor.tsx)
+  ----------------------------------------
+  1. Connect to ws://localhost:3001/presence
+  2. On Monaco onDidChangeCursorPosition:
+       - Send { userId, roomCode, cursor, selection, color, name }
+  3. On message from server (other users' cursors):
+       - Create Monaco deltaDecorations for each remote cursor
+       - Colored vertical bar decoration for cursor position
+       - Highlighted range decoration for selection
+       - Username label above cursor via content::before CSS
+  4. On user-left event: remove their decorations
+
+  7.4  Language Selector
+  -----------------------
+  • Fetch /api/languages on mount
+  • Map Piston language names to Monaco language IDs:
+      "python" → "python",  "javascript" → "javascript",  "cpp" → "cpp"  etc.
+  • On change: update Monaco model language + submitOp on ShareDB doc language field
+
+  7.5  Code Execution Flow
+  ------------------------
+  1. User clicks Run
+  2. Capture current Monaco editor value
+  3. POST /api/execute with { language, version, code }
+  4. Show loading spinner in output panel
+  5. On response: render stdout in green, stderr in red, show exit code + time
+
+  7.6  Cursor Color Assignment
+  ----------------------------
+  • On room join, assign user a color from a fixed palette:
+      #FF6B6B  #4ECDC4  #45B7D1  #96CEB4  #FFEAA7  #DDA0DD  #98D8C8
+  • Store in localStorage — persists on refresh
+  • Send color with every presence update
+
+
+────────────────────────────────────────────────────────────────────────────────
+8. OPERATIONAL TRANSFORMATION — HOW IT WORKS
+────────────────────────────────────────────────────────────────────────────────
+
+ShareDB uses JSON OT with a text0 type for string content.
+
+  Insert at position 5:
+    op = [{ p: ['content', 5], si: 'x' }]    // si = string insert
+
+  Delete at position 3:
+    op = [{ p: ['content', 3], sd: 'a' }]    // sd = string delete
+
+Convergence guarantee:
+  If User A and User B both submit ops concurrently at version N, ShareDB's
+  server transforms both ops against each other so both users end up with the
+  same document state — no locking, no central arbitration needed.
+
+
+────────────────────────────────────────────────────────────────────────────────
+9. KEY PERFORMANCE TARGETS
+────────────────────────────────────────────────────────────────────────────────
+
+  Metric                       Target    How
+  ──────────────────────────   ───────   ──────────────────────────────────────
+  Edit sync latency            < 50ms    Local WebSocket, minimal op payload
+  Code execution turnaround    < 3s      Piston API fast for short scripts
+  Concurrent users per room    10+       ShareDB handles fan-out efficiently
+  Languages supported          10+       Piston supports 50+ runtimes
+
+
+────────────────────────────────────────────────────────────────────────────────
+10. SUGGESTED FILE STRUCTURE
+────────────────────────────────────────────────────────────────────────────────
+
+  /
+  ├── client/
+  │   ├── src/
+  │   │   ├── components/
+  │   │   │   ├── MonacoEditor.tsx
+  │   │   │   ├── TopBar.tsx
+  │   │   │   ├── OutputPanel.tsx
+  │   │   │   └── UserList.tsx
+  │   │   ├── pages/
+  │   │   │   ├── LandingPage.tsx
+  │   │   │   └── EditorPage.tsx
+  │   │   ├── hooks/
+  │   │   │   ├── useShareDB.ts
+  │   │   │   └── usePresence.ts
+  │   │   └── App.tsx
+  │   └── Dockerfile
+  ├── server/
+  │   ├── src/
+  │   │   ├── sharedb.ts
+  │   │   ├── presence.ts
+  │   │   ├── routes/
+  │   │   │   ├── rooms.ts
+  │   │   │   ├── execute.ts
+  │   │   │   └── languages.ts
+  │   │   └── index.ts
+  │   └── Dockerfile
+  ├── docker-compose.yml
+  └── init.sql                 ← runs schema on postgres startup
+
+================================================================================

@@ -1,0 +1,39 @@
+services:
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_DB: collab_editor
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: secret
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+
+  server:
+    build: ./server
+    ports:
+      - "3001:3001"
+    environment:
+      DATABASE_URL: postgres://admin:secret@postgres:5432/collab_editor
+      PISTON_API_URL: http://piston:2000/api/v2
+    depends_on:
+      - postgres
+
+  client:
+    build: ./client
+    ports:
+      - "3000:3000"
+    environment:
+      VITE_SERVER_URL: http://localhost:3001
+
+  piston:
+    image: ghcr.io/engineer-man/piston
+    entrypoint: ["bash", "-c", "sed -i '155d; s/isolate --init --cg/isolate --init/g; s/isolate --cleanup --cg/isolate --cleanup/g; s/--cg-mem/--mem/g' /piston_api/src/job.js && mkdir -p /piston/packages && chown -R piston:piston /piston && su -- piston -c 'node /piston_api/src'"]
+    ports:
+      - "2000:2000"
+    privileged: true
+
+volumes:
+  pgdata:
