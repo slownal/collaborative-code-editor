@@ -10,7 +10,7 @@ import { runMigrations } from './db';
 import { ensurePistonPackages } from './pistonInit';
 
 const app = express();
-app.use(cors());
+app.use(cors({ origin: true, credentials: true }));
 app.use(express.json());
 
 app.use('/api/rooms', roomsRouter);

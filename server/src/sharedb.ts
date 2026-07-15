@@ -7,8 +7,13 @@ import ShareDBPostgres from 'sharedb-postgres';
 import WebSocketJSONStream from '@teamwork/websocket-json-stream';
 
 export function setupShareDB(server: Server) {
+  const isProductionCloud = process.env.DATABASE_URL && 
+    !process.env.DATABASE_URL.includes('localhost') && 
+    !process.env.DATABASE_URL.includes('postgres:5432');
+
   const db = ShareDBPostgres({
-    connectionString: process.env.DATABASE_URL || 'postgres://admin:secret@localhost:5432/collab_editor'
+    connectionString: process.env.DATABASE_URL || 'postgres://admin:secret@localhost:5432/collab_editor',
+    ssl: isProductionCloud ? { rejectUnauthorized: false } : false
   });
   
   const backend = new ShareDB({ db });
